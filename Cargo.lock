@@ -1354,6 +1354,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "smtp-proto",
  "tempfile",
  "tokio",
  "tokio-rustls",

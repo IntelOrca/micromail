@@ -121,6 +121,15 @@ pub struct DeliveryConfig {
     /// "auto" uses implicit TLS for port 465 and STARTTLS elsewhere,
     /// falling back to plaintext when STARTTLS is not advertised.
     pub relay_tls: String,
+    /// TLS policy for direct MX delivery (no relay): "verify" or
+    /// "opportunistic". "verify" (the default) uses STARTTLS when offered and
+    /// requires a certificate valid for the MX host name, so a server with a
+    /// mismatched, expired or self-signed certificate cannot be delivered to.
+    /// "opportunistic" uses STARTTLS when offered without checking the
+    /// certificate, and delivers without TLS when STARTTLS is refused or the
+    /// handshake fails (RFC 7435; the default in Postfix and Exim). Either way
+    /// mail goes out unencrypted when the server does not offer STARTTLS.
+    pub mx_tls: String,
     /// Outbound timeout in seconds.
     pub timeout_secs: u64,
 }
@@ -132,6 +141,7 @@ impl Default for DeliveryConfig {
             relay_username: None,
             relay_password: None,
             relay_tls: "auto".into(),
+            mx_tls: "verify".into(),
             timeout_secs: 300,
         }
     }
@@ -552,6 +562,7 @@ log = "info""#,
         assert!(config.smtp.enabled);
         assert!(config.api.enabled);
         assert_eq!(config.delivery.relay_tls, "auto");
+        assert_eq!(config.delivery.mx_tls, "verify");
         assert_eq!(config.retry.max_attempts, 5);
     }
 }

@@ -2,10 +2,15 @@ use crate::config::Config;
 use crate::dkim::{headers_to_sign, DkimManager, DkimSigner};
 use crate::error::{Error, Result};
 use mail_send::smtp::message::Message;
+use mail_send::smtp::tls::build_tls_connector;
+use mail_send::smtp::AssertReply;
 use mail_send::{Credentials, SmtpClient, SmtpClientBuilder};
+use smtp_proto::{EhloResponse, EXT_START_TLS};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite {}
 impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
@@ -34,6 +39,29 @@ impl TlsMode {
     }
 }
 
+/// TLS policy for direct MX delivery (`delivery.mx_tls`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MxTls {
+    /// STARTTLS when offered, with the certificate checked against the MX
+    /// host name. A failed handshake fails the attempt.
+    Verify,
+    /// STARTTLS when offered, without checking the certificate. When STARTTLS
+    /// is refused or the handshake fails, reconnect and deliver without TLS.
+    Opportunistic,
+}
+
+impl MxTls {
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "verify" => Ok(MxTls::Verify),
+            "opportunistic" => Ok(MxTls::Opportunistic),
+            other => Err(Error::Config(format!(
+                "invalid delivery.mx_tls value {other:?}; expected verify or opportunistic"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Relay {
     host: String,
@@ -47,6 +75,8 @@ struct Relay {
 pub struct Delivery {
     dkim: Arc<DkimManager>,
     relay: Option<Relay>,
+    /// TLS policy for direct MX delivery.
+    mx_tls: MxTls,
     timeout: Duration,
     /// Hostname announced in the outbound SMTP EHLO.
     hostname: String,
@@ -104,11 +134,13 @@ impl Delivery {
             None => None,
         };
 
+        let mx_tls = MxTls::from_str(&config.delivery.mx_tls)?;
         let resolver = build_resolver()?;
 
         Ok(Delivery {
             dkim,
             relay,
+            mx_tls,
             timeout: Duration::from_secs(config.delivery.timeout_secs.max(1)),
             hostname: config.hostname.clone(),
             resolver,
@@ -131,6 +163,7 @@ impl Delivery {
                 username: None,
                 password: None,
             }),
+            mx_tls: MxTls::Verify,
             timeout: Duration::from_secs(1),
             hostname: "localhost".into(),
             resolver: build_resolver().expect("test resolver"),
@@ -257,16 +290,15 @@ impl Delivery {
         let mut last_err = None;
         let mut client = None;
         for host in &hosts {
-            match self
-                .connect_target(host, 25, TlsMode::Auto, None, None)
-                .await
-            {
+            match self.connect_mx(host, 25).await {
                 Ok(c) => {
                     client = Some(c);
                     break;
                 }
                 Err(e) => {
-                    tracing::debug!(host = %host, err = %e, "MX connection failed; trying next");
+                    // warn, not debug: only the last host's error reaches the
+                    // caller, so this is the only record of the others.
+                    tracing::warn!(host = %host, err = %e, "MX connection failed; trying next");
                     last_err = Some(e);
                 }
             }
@@ -325,6 +357,72 @@ impl Delivery {
                 }
             }
         }
+    }
+
+    /// Connect to one MX host according to the `delivery.mx_tls` policy.
+    async fn connect_mx(&self, host: &str, port: u16) -> Result<SmtpClient<DynStream>> {
+        match self.mx_tls {
+            MxTls::Verify => {
+                self.connect_target(host, port, TlsMode::Auto, None, None)
+                    .await
+            }
+            MxTls::Opportunistic => self.connect_mx_opportunistic(host, port).await,
+        }
+    }
+
+    /// Opportunistic STARTTLS (RFC 7435): encrypt when the server offers it,
+    /// without checking its certificate, and fall back to a fresh plaintext
+    /// connection only when the STARTTLS step itself fails. Failures before
+    /// that (connect, greeting, EHLO) fail the attempt as usual.
+    async fn connect_mx_opportunistic(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<SmtpClient<DynStream>> {
+        let (client, ehlo) = self.open_plain_session(host, port).await?;
+        if !ehlo.has_capability(EXT_START_TLS) {
+            return Ok(box_client(client));
+        }
+        match self.start_tls_unverified(client, host).await {
+            Ok(client) => Ok(box_client(client)),
+            Err(e) => {
+                tracing::warn!(host = %host, err = %e, "STARTTLS failed; retrying without TLS");
+                let (client, _) = self.open_plain_session(host, port).await?;
+                Ok(box_client(client))
+            }
+        }
+    }
+
+    /// Connect, read the greeting and send EHLO, without TLS.
+    async fn open_plain_session(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(SmtpClient<TcpStream>, EhloResponse<String>)> {
+        let stream = tokio::time::timeout(self.timeout, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| mail_send::Error::Timeout)?
+            .map_err(mail_send::Error::Io)?;
+        let mut client = SmtpClient {
+            stream,
+            timeout: self.timeout,
+        };
+        client.read().await?.assert_positive_completion()?;
+        let ehlo = client.ehlo(&self.hostname).await?;
+        Ok((client, ehlo))
+    }
+
+    /// Upgrade with STARTTLS, accepting any certificate, then repeat EHLO
+    /// (RFC 3207 section 4.2: the server forgets the pre-TLS session).
+    async fn start_tls_unverified(
+        &self,
+        client: SmtpClient<TcpStream>,
+        host: &str,
+    ) -> Result<SmtpClient<TlsStream<TcpStream>>> {
+        let connector = build_tls_connector(true).map_err(Error::Tls)?;
+        let mut client = client.start_tls(&connector, host).await?;
+        client.ehlo(&self.hostname).await?;
+        Ok(client)
     }
 
     async fn send_message<'x>(
@@ -648,5 +746,263 @@ mod tests {
             .unwrap();
 
         assert_eq!(server.join().unwrap(), "EHLO helo.example");
+    }
+
+    #[test]
+    fn mx_tls_parsing() {
+        assert_eq!(MxTls::from_str("verify").unwrap(), MxTls::Verify);
+        assert_eq!(
+            MxTls::from_str("Opportunistic").unwrap(),
+            MxTls::Opportunistic
+        );
+        assert!(MxTls::from_str("none").is_err());
+    }
+
+    /// How the fake MX server treats STARTTLS.
+    enum FakeStartTls {
+        NotOffered,
+        Refused,
+        Accepted(tokio_rustls::TlsAcceptor),
+        /// Says 220 to STARTTLS, then sends bytes that are not TLS.
+        BrokenHandshake,
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct FakeConn {
+        starttls: bool,
+        tls: bool,
+        delivered: bool,
+    }
+
+    /// Serve SMTP commands until QUIT/EOF, or until STARTTLS is accepted
+    /// (returns true, with the stream ready for the TLS handshake).
+    async fn fake_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        offer_starttls: bool,
+        refuse_starttls: bool,
+        conn: &mut FakeConn,
+    ) -> (bool, S) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut in_data = false;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return (false, reader.into_inner()),
+                Ok(_) => {}
+            }
+            let command = line.trim_end();
+            let reply: &[u8] = if in_data {
+                if command != "." {
+                    continue;
+                }
+                in_data = false;
+                conn.delivered = true;
+                b"250 OK queued\r\n"
+            } else if command.starts_with("EHLO ") {
+                if offer_starttls {
+                    b"250-test\r\n250-STARTTLS\r\n250 OK\r\n"
+                } else {
+                    b"250-test\r\n250 OK\r\n"
+                }
+            } else if command == "STARTTLS" {
+                conn.starttls = true;
+                if refuse_starttls {
+                    b"454 4.7.0 TLS not available\r\n"
+                } else {
+                    let mut stream = reader.into_inner();
+                    stream
+                        .write_all(b"220 Ready to start TLS\r\n")
+                        .await
+                        .unwrap();
+                    return (true, stream);
+                }
+            } else if command == "DATA" {
+                in_data = true;
+                b"354 End data with <CR><LF>.<CR><LF>\r\n"
+            } else if command == "QUIT" {
+                let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                return (false, reader.into_inner());
+            } else {
+                b"250 OK\r\n"
+            };
+            if reader.get_mut().write_all(reply).await.is_err() {
+                return (false, reader.into_inner());
+            }
+        }
+    }
+
+    /// Accept up to `max_conns` connections (stopping early once a message is
+    /// delivered) and report what happened on each.
+    async fn run_fake_mx(
+        listener: tokio::net::TcpListener,
+        mode: FakeStartTls,
+        max_conns: usize,
+    ) -> Vec<FakeConn> {
+        use tokio::io::AsyncWriteExt;
+        let mut conns = Vec::new();
+        while conns.len() < max_conns {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            tcp.write_all(b"220 test ESMTP\r\n").await.unwrap();
+            let mut conn = FakeConn::default();
+            let offer = !matches!(mode, FakeStartTls::NotOffered);
+            let refuse = matches!(mode, FakeStartTls::Refused);
+            let (upgrade, mut tcp) = fake_smtp_commands(tcp, offer, refuse, &mut conn).await;
+            if upgrade {
+                match &mode {
+                    FakeStartTls::Accepted(acceptor) => {
+                        if let Ok(tls) = acceptor.accept(tcp).await {
+                            conn.tls = true;
+                            fake_smtp_commands(tls, false, false, &mut conn).await;
+                        }
+                    }
+                    FakeStartTls::BrokenHandshake => {
+                        let _ = tcp.write_all(b"this is not a TLS record\r\n").await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let delivered = conn.delivered;
+            conns.push(conn);
+            if delivered {
+                break;
+            }
+        }
+        conns
+    }
+
+    /// Acceptor whose self-signed certificate names a different host, so it
+    /// fails verification both for its name and for its issuer.
+    fn mismatched_cert_acceptor() -> tokio_rustls::TlsAcceptor {
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["mx.other.example".into()]).unwrap();
+        let key =
+            rustls_pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    /// Run one MX delivery against a fake server. Returns the client result
+    /// and what the server saw.
+    async fn deliver_to_fake_mx(
+        mx_tls: &str,
+        mode: FakeStartTls,
+        max_conns: usize,
+    ) -> (Result<()>, Vec<FakeConn>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(run_fake_mx(listener, mode, max_conns));
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            hostname: "helo.example".into(),
+            delivery: crate::config::DeliveryConfig {
+                mx_tls: mx_tls.into(),
+                timeout_secs: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let delivery = Delivery::from_config(&config, dir.path()).unwrap();
+        let result = async {
+            let mut client = delivery.connect_mx("127.0.0.1", port).await?;
+            let message = Message::new(
+                "sender@example.com",
+                ["rcpt@example.com"],
+                &b"Subject: test\r\n\r\nbody\r\n"[..],
+            );
+            delivery.send_message(&mut client, message).await
+        }
+        .await;
+
+        let conns = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        (result, conns)
+    }
+
+    #[tokio::test]
+    async fn opportunistic_mx_tls_accepts_mismatched_certificate() {
+        let (result, conns) = deliver_to_fake_mx(
+            "opportunistic",
+            FakeStartTls::Accepted(mismatched_cert_acceptor()),
+            1,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            conns,
+            vec![FakeConn {
+                starttls: true,
+                tls: true,
+                delivered: true
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_mx_tls_rejects_mismatched_certificate() {
+        let (result, conns) = deliver_to_fake_mx(
+            "verify",
+            FakeStartTls::Accepted(mismatched_cert_acceptor()),
+            1,
+        )
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("certificate"), "{err}");
+        assert!(!conns[0].delivered);
+    }
+
+    #[tokio::test]
+    async fn opportunistic_mx_tls_falls_back_when_handshake_fails() {
+        let (result, conns) =
+            deliver_to_fake_mx("opportunistic", FakeStartTls::BrokenHandshake, 2).await;
+        result.unwrap();
+        assert_eq!(
+            conns,
+            vec![
+                FakeConn {
+                    starttls: true,
+                    tls: false,
+                    delivered: false
+                },
+                FakeConn {
+                    starttls: false,
+                    tls: false,
+                    delivered: true
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn opportunistic_mx_tls_falls_back_when_starttls_refused() {
+        let (result, conns) = deliver_to_fake_mx("opportunistic", FakeStartTls::Refused, 2).await;
+        result.unwrap();
+        assert_eq!(conns.len(), 2);
+        assert!(conns[0].starttls && !conns[0].delivered);
+        assert!(!conns[1].starttls && !conns[1].tls && conns[1].delivered);
+    }
+
+    #[tokio::test]
+    async fn opportunistic_mx_tls_sends_plain_when_starttls_not_offered() {
+        let (result, conns) =
+            deliver_to_fake_mx("opportunistic", FakeStartTls::NotOffered, 1).await;
+        result.unwrap();
+        assert_eq!(
+            conns,
+            vec![FakeConn {
+                starttls: false,
+                tls: false,
+                delivered: true
+            }]
+        );
     }
 }

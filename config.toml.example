@@ -44,6 +44,7 @@ token = "literal:change-me-token"
 # relay_username = "u"
 # relay_password = "literal:p"     # literal only: sent to the remote relay
 relay_tls = "auto"           # auto, starttls, tls, plain
+mx_tls = "verify"            # direct MX: verify (strict cert check) or opportunistic
 timeout_secs = 30            # default 300; 30 suits direct-MX smoke tests
 
 [retry]

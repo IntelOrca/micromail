@@ -1,3 +1,10 @@
+## 0.2.2 (2026-12-12)
+
+- Feature: `[delivery] mx_tls = "opportunistic"` for direct MX delivery - uses STARTTLS without checking the certificate, and retries without TLS when STARTTLS is refused or the handshake fails (RFC 7435). Delivers to mail servers whose certificate does not match their MX name, has expired or is self-signed, which `verify` (the default, unchanged) never delivers to.
+- Feature: `send --from` accepts a display name.
+- Fix: Outbound EHLO uses the configured `hostname` instead of the machine's hostname.
+- Fix: Each failed MX host is now logged at `warn`, not just the last one.
+
 ## 0.2.1 (2026-10-17)
 
 - Fix: DKIM TXT record for RSA keys now publishes `p=` as a DER SubjectPublicKeyInfo (RFC 6376 section 3.6.1) instead of a bare PKCS#1 RSAPublicKey, which strict verifiers reject as an unusable key. Keys published by earlier versions can be converted by prefixing `MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A` to a 2048-bit `p=` value; the private key is unchanged.
