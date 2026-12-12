@@ -164,7 +164,7 @@ Usernames are matched ASCII case-insensitively; passwords exactly.
 | `relay_username` / `relay_password` | — | Relay credentials (`relay_password` accepts `literal:` only) |
 | `relay_tls` | `"auto"` | `auto`, `starttls`, `tls`, `plain` |
 | `mx_tls` | `"verify"` | Direct MX only. `verify`: STARTTLS with the certificate checked against the MX host name; a mismatched, expired or self-signed certificate fails delivery. `opportunistic`: STARTTLS without checking the certificate; if the STARTTLS command is refused or the handshake fails or times out, reconnects to the same address and delivers without TLS (RFC 7435). See [Delivery modes](#delivery-modes) |
-| `timeout_secs` | `300` | Timeout for each network step: connecting (TCP, greeting, EHLO), the TLS upgrade, and each SMTP command |
+| `timeout_secs` | `300` | Network timeout, applied per step: connection setup (verified TLS: TCP, greeting, EHLO, STARTTLS and handshake together; opportunistic: TCP, greeting and EHLO, then STARTTLS and handshake; plaintext: TCP and greeting), then each SMTP command. An opportunistic attempt at one MX host can take about three times this |
 
 **`[retry]`**
 
@@ -262,9 +262,10 @@ secrets for high-throughput endpoints.
   self-signed), and mail to them is never delivered. `mx_tls = "opportunistic"` delivers to
   them: the connection is still encrypted, but the server is not authenticated. If the
   STARTTLS command is refused or the handshake fails or times out, micromail reconnects to the
-  same address and delivers without TLS. Once TLS is up it never falls back: a failure after the
-  handshake fails the attempt, which is retried later. The log line `connected to MX` records
-  `tls = verified | unverified | none` for each delivery.
+  same address and delivers without TLS. Once TLS is up with an MX host it never falls back to
+  plaintext with that host: a failure after the handshake moves on to the next MX host (which
+  is contacted under the same rules), and if every host fails the message is retried later.
+  The log line `connected to MX` records `tls = verified | unverified | none` for each delivery.
 
   Neither mode stops an active attacker, who can strip STARTTLS from the server's EHLO reply,
   after which both modes send in plaintext. micromail does not implement MTA-STS or DANE.

@@ -605,15 +605,32 @@ fn insert_dkim_header(original: &[u8], dkim_header: &str) -> Vec<u8> {
     }
 }
 
-/// `connect_plain` bounds only the TCP connect; a server that accepts and
-/// never sends its greeting would otherwise stall the delivery forever.
+/// mail-send's `connect_plain`, with the greeting under the timeout too: it
+/// bounds only the TCP connect, so a server that accepts and never greets
+/// would stall the delivery (and the queue) forever. EHLO and AUTH keep their
+/// own per-command deadlines, as in `connect_plain`.
 async fn connect_plain_bounded(
     builder: &SmtpClientBuilder<&str>,
     timeout: Duration,
 ) -> Result<SmtpClient<TcpStream>> {
-    Ok(tokio::time::timeout(timeout, builder.connect_plain())
+    let greeted = async {
+        let mut client = SmtpClient {
+            stream: TcpStream::connect(builder.addr.as_str()).await?,
+            timeout: builder.timeout,
+        };
+        client.read().await?.assert_positive_completion()?;
+        Ok::<_, mail_send::Error>(client)
+    };
+    let mut client = tokio::time::timeout(timeout, greeted)
         .await
-        .map_err(|_| mail_send::Error::Timeout)??)
+        .map_err(|_| mail_send::Error::Timeout)??;
+    let capabilities = client
+        .capabilities(&builder.local_host, builder.is_lmtp)
+        .await?;
+    if let Some(credentials) = &builder.credentials {
+        client.authenticate(credentials, &capabilities).await?;
+    }
+    Ok(client)
 }
 
 fn make_builder<'a>(
@@ -840,6 +857,8 @@ mod tests {
     enum FakeMode {
         /// Never sends a greeting; holds the connection until the client leaves.
         SilentGreeting,
+        /// First connection: no STARTTLS offered. Later ones: no greeting.
+        SilentAfterPlainEhlo,
         NoStartTls,
         RefuseStartTls,
         AcceptStartTls(tokio_rustls::TlsAcceptor),
@@ -924,47 +943,71 @@ mod tests {
         }
     }
 
-    /// Serve connections one at a time until aborted, counting each as soon
-    /// as it is accepted and recording what happened once it closes.
+    /// Serve connections one at a time until `shutdown` fires, then serve
+    /// any connections still pending in the backlog, and return what happened
+    /// on each.
     async fn run_fake_mx(
         listener: tokio::net::TcpListener,
         mode: FakeMode,
-        accepted: Arc<std::sync::atomic::AtomicUsize>,
-        conns: Arc<std::sync::Mutex<Vec<FakeConn>>>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Vec<FakeConn> {
+        let mut conns = Vec::new();
         loop {
-            let (mut tcp, _) = listener.accept().await.unwrap();
-            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut conn = FakeConn::default();
-            if matches!(mode, FakeMode::SilentGreeting) {
-                let mut sink = Vec::new();
-                let _ = tcp.read_to_end(&mut sink).await;
-            } else {
-                let _ = tcp.write_all(b"220 test ESMTP\r\n").await;
-                let offer = !matches!(mode, FakeMode::NoStartTls);
-                let refuse = matches!(mode, FakeMode::RefuseStartTls);
-                let (upgrade, mut tcp) =
-                    fake_smtp_commands(tcp, offer, refuse, false, &mut conn).await;
-                if upgrade {
-                    match &mode {
-                        FakeMode::AcceptStartTls(acceptor)
-                        | FakeMode::RejectEhloAfterTls(acceptor) => {
-                            let reject = matches!(mode, FakeMode::RejectEhloAfterTls(_));
-                            if let Ok(tls) = acceptor.accept(tcp).await {
-                                conn.tls = true;
-                                fake_smtp_commands(tls, false, false, reject, &mut conn).await;
-                            }
-                        }
-                        FakeMode::BrokenHandshake => {
-                            let _ = tcp.write_all(b"this is not a TLS record\r\n").await;
-                        }
-                        _ => unreachable!(),
+            tokio::select! {
+                biased;
+                accepted = listener.accept() => {
+                    let (tcp, _) = accepted.unwrap();
+                    conns.push(serve_fake_conn(tcp, &mode, conns.len()).await);
+                }
+                _ = shutdown.changed() => break,
+            }
+        }
+        while let Ok(Ok((tcp, _))) =
+            tokio::time::timeout(Duration::from_millis(100), listener.accept()).await
+        {
+            conns.push(serve_fake_conn(tcp, &mode, conns.len()).await);
+        }
+        conns
+    }
+
+    /// Serve one connection until the client leaves.
+    async fn serve_fake_conn(
+        mut tcp: tokio::net::TcpStream,
+        mode: &FakeMode,
+        index: usize,
+    ) -> FakeConn {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = FakeConn::default();
+        let silent = match mode {
+            FakeMode::SilentGreeting => true,
+            FakeMode::SilentAfterPlainEhlo => index > 0,
+            _ => false,
+        };
+        if silent {
+            let mut sink = Vec::new();
+            let _ = tcp.read_to_end(&mut sink).await;
+            return conn;
+        }
+        let _ = tcp.write_all(b"220 test ESMTP\r\n").await;
+        let offer = !matches!(mode, FakeMode::NoStartTls | FakeMode::SilentAfterPlainEhlo);
+        let refuse = matches!(mode, FakeMode::RefuseStartTls);
+        let (upgrade, mut tcp) = fake_smtp_commands(tcp, offer, refuse, false, &mut conn).await;
+        if upgrade {
+            match mode {
+                FakeMode::AcceptStartTls(acceptor) | FakeMode::RejectEhloAfterTls(acceptor) => {
+                    let reject = matches!(mode, FakeMode::RejectEhloAfterTls(_));
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        conn.tls = true;
+                        fake_smtp_commands(tls, false, false, reject, &mut conn).await;
                     }
                 }
+                FakeMode::BrokenHandshake => {
+                    let _ = tcp.write_all(b"this is not a TLS record\r\n").await;
+                }
+                _ => unreachable!(),
             }
-            conns.lock().unwrap().push(conn);
         }
+        conn
     }
 
     /// Acceptor whose self-signed certificate names a different host, so it
@@ -993,9 +1036,8 @@ mod tests {
     ) -> (Result<MxTransport>, Vec<FakeConn>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let conns = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = tokio::spawn(run_fake_mx(listener, mode, accepted.clone(), conns.clone()));
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(run_fake_mx(listener, mode, shutdown_rx));
 
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::Config {
@@ -1022,17 +1064,13 @@ mod tests {
             .await
             .expect("client did not finish");
 
-        // Every client connection waits for the server to accept it, so the
-        // accepted count is final; wait for the server to record them all.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while conns.lock().unwrap().len() < accepted.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("server did not finish");
-        server.abort();
-        let conns = conns.lock().unwrap().clone();
+        // The client has closed every connection it opened; the server serves
+        // the rest of its backlog and stops.
+        shutdown.send(true).unwrap();
+        let conns = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server did not finish")
+            .unwrap();
         (result, conns)
     }
 
@@ -1151,6 +1189,17 @@ mod tests {
         assert!(err.contains("timed out") || err.contains("imeout"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(conns.len(), 1, "no plaintext retry after a timeout");
+    }
+
+    #[tokio::test]
+    async fn verify_mx_tls_times_out_on_silent_plaintext_reconnect() {
+        let started = std::time::Instant::now();
+        let (result, conns) = deliver_to_fake_mx("verify", FakeMode::SilentAfterPlainEhlo, 1).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("imeout") || err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(conns.len(), 2);
+        assert!(!conns[1].delivered);
     }
 
     #[tokio::test]

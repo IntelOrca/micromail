@@ -4,7 +4,7 @@
 - Feature: Each MX delivery logs `tls = verified | unverified | none`, and each failed MX host is logged at `warn`, not just the last one.
 - Feature: `send --from` accepts a display name.
 - Fix: Outbound EHLO uses the configured `hostname` instead of the machine's hostname.
-- Fix: A server that accepts the connection but never sends its greeting no longer stalls delivery (and with it the whole queue) when micromail connects without TLS; the greeting now falls under `timeout_secs`.
+- Fix: A server that accepts the connection but never sends its greeting no longer stalls delivery (and with it the whole queue) when micromail connects without TLS (relay `plain`, or an MX/relay that does not offer STARTTLS); the greeting now falls under `timeout_secs`.
 
 ## 0.2.1 (2026-10-17)
 
