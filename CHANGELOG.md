@@ -1,9 +1,10 @@
-## 0.2.2 (2026-12-12)
+## Unreleased
 
-- Feature: `[delivery] mx_tls = "opportunistic"` for direct MX delivery - uses STARTTLS without checking the certificate, and retries without TLS when STARTTLS is refused or the handshake fails (RFC 7435). Delivers to mail servers whose certificate does not match their MX name, has expired or is self-signed, which `verify` (the default, unchanged) never delivers to.
+- Feature: `[delivery] mx_tls = "opportunistic"` for direct MX delivery - uses STARTTLS without checking the certificate (RFC 7435), and reconnects to the same address without TLS when the STARTTLS command is refused or the handshake fails or times out. Delivers to mail servers whose certificate does not match their MX name, has expired or is self-signed, which `verify` (the default, unchanged) never delivers to. An invalid value is rejected at startup and by `config set`.
+- Feature: Each MX delivery logs `tls = verified | unverified | none`, and each failed MX host is logged at `warn`, not just the last one.
 - Feature: `send --from` accepts a display name.
 - Fix: Outbound EHLO uses the configured `hostname` instead of the machine's hostname.
-- Fix: Each failed MX host is now logged at `warn`, not just the last one.
+- Fix: A server that accepts the connection but never sends its greeting no longer stalls delivery (and with it the whole queue) when micromail connects without TLS; the greeting now falls under `timeout_secs`.
 
 ## 0.2.1 (2026-10-17)
 

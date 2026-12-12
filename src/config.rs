@@ -126,9 +126,10 @@ pub struct DeliveryConfig {
     /// requires a certificate valid for the MX host name, so a server with a
     /// mismatched, expired or self-signed certificate cannot be delivered to.
     /// "opportunistic" uses STARTTLS when offered without checking the
-    /// certificate, and delivers without TLS when STARTTLS is refused or the
-    /// handshake fails (RFC 7435; the default in Postfix and Exim). Either way
-    /// mail goes out unencrypted when the server does not offer STARTTLS.
+    /// certificate (RFC 7435), and reconnects to the same address without TLS
+    /// when the STARTTLS command is refused or the handshake fails or times
+    /// out. Either way mail goes out unencrypted when the server does not
+    /// offer STARTTLS.
     pub mx_tls: String,
     /// Outbound timeout in seconds.
     pub timeout_secs: u64,
@@ -276,6 +277,7 @@ impl Config {
 
     /// Reject semantically invalid credential combinations.
     pub(crate) fn validate(&self) -> Result<()> {
+        crate::send::MxTls::from_str(&self.delivery.mx_tls)?;
         if matches!(&self.delivery.relay_password, Some(Secret::Argon2(_))) {
             return Err(Error::Config(
                 "delivery.relay_password cannot use \"argon2:\": the password must be \

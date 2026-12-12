@@ -163,8 +163,8 @@ Usernames are matched ASCII case-insensitively; passwords exactly.
 | `relay` | unset | Unset = direct MX delivery; e.g. `"smtp.provider.com:587"` |
 | `relay_username` / `relay_password` | — | Relay credentials (`relay_password` accepts `literal:` only) |
 | `relay_tls` | `"auto"` | `auto`, `starttls`, `tls`, `plain` |
-| `mx_tls` | `"verify"` | Direct MX only. `verify`: STARTTLS with the certificate checked against the MX host name; a mismatched, expired or self-signed certificate fails delivery. `opportunistic`: STARTTLS without checking the certificate, and plaintext if STARTTLS is refused or the handshake fails (RFC 7435, as Postfix and Exim do by default) |
-| `timeout_secs` | `300` | Per-delivery timeout |
+| `mx_tls` | `"verify"` | Direct MX only. `verify`: STARTTLS with the certificate checked against the MX host name; a mismatched, expired or self-signed certificate fails delivery. `opportunistic`: STARTTLS without checking the certificate; if the STARTTLS command is refused or the handshake fails or times out, reconnects to the same address and delivers without TLS (RFC 7435). See [Delivery modes](#delivery-modes) |
+| `timeout_secs` | `300` | Timeout for each network step: connecting (TCP, greeting, EHLO), the TLS upgrade, and each SMTP command |
 
 **`[retry]`**
 
@@ -260,9 +260,14 @@ secrets for high-throughput endpoints.
   By default (`mx_tls = "verify"`) the MX certificate must be valid for the MX host name.
   Many real mail servers fail that check (a shared certificate for another name, expired or
   self-signed), and mail to them is never delivered. `mx_tls = "opportunistic"` delivers to
-  them: the connection is still encrypted, but not authenticated, and falls back to plaintext
-  when the TLS handshake fails. Note that neither mode stops an active attacker, who can strip
-  STARTTLS from the server's EHLO reply, after which both modes send in plaintext.
+  them: the connection is still encrypted, but the server is not authenticated. If the
+  STARTTLS command is refused or the handshake fails or times out, micromail reconnects to the
+  same address and delivers without TLS. Once TLS is up it never falls back: a failure after the
+  handshake fails the attempt, which is retried later. The log line `connected to MX` records
+  `tls = verified | unverified | none` for each delivery.
+
+  Neither mode stops an active attacker, who can strip STARTTLS from the server's EHLO reply,
+  after which both modes send in plaintext. micromail does not implement MTA-STS or DANE.
 - **Relay** — set `[delivery] relay = "smtp.provider.com:587"` (+ credentials) and everything
   is handed to your provider instead.
 
